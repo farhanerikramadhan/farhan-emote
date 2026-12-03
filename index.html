@@ -11,13 +11,13 @@
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
   #stage { position: fixed; inset: 0; will-change: transform; }
-  #video, #grade, #fx, #sky, #light, #person, #front {
+  #video, #bg, #grade, #fx, #sky, #light, #person, #front {
     position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
   }
-  #video { object-fit: cover; transform: scaleX(-1); }
+  #video { object-fit: cover; opacity: 0; }   /* hanya sumber, tidak ditampilkan */
   /* gelapkan suasana sesuai efek */
   #grade { background: #040a1c; opacity: 0; }
-  #sky, #light, #front { mix-blend-mode: screen; }   /* cahaya menyatu dengan kamera */
+  #sky, #light { mix-blend-mode: screen; }   /* cahaya menyatu dengan kamera */
   #vignette {
     position: fixed; inset: 0; pointer-events: none;
     background: radial-gradient(ellipse at center, transparent 50%, rgba(0,0,0,.55) 100%);
@@ -73,12 +73,12 @@
 
 <div id="stage">
   <video id="video" autoplay playsinline muted></video>
+  <canvas id="bg"></canvas>      <!-- latar kamera -->
   <div id="grade"></div>
   <canvas id="fx"></canvas>      <!-- belakang orang -->
   <canvas id="sky"></canvas>     <!-- jejak petasan -->
   <canvas id="light"></canvas>   <!-- cahaya belakang -->
   <canvas id="person"></canvas>  <!-- orang (hasil segmentasi) -->
-  <canvas id="front"></canvas>   <!-- efek tipis di depan -->
 </div>
 <div id="vignette"></div>
 
@@ -103,9 +103,11 @@
 /* ================= SETUP ================= */
 const $ = id => document.getElementById(id);
 const video = $("video"), stage = $("stage"), grade = $("grade");
-const fxC = $("fx"), skyC = $("sky"), lightC = $("light"), personC = $("person"), frontC = $("front");
+const fxC = $("fx"), skyC = $("sky"), lightC = $("light"), personC = $("person"), bgC = $("bg");
 const fx = fxC.getContext("2d"), sx = skyC.getContext("2d"), lx = lightC.getContext("2d");
-const px2 = personC.getContext("2d"), fr = frontC.getContext("2d");
+const px2 = personC.getContext("2d"), bx2 = bgC.getContext("2d");
+const fr = fx;   // semua efek digambar di BELAKANG orang
+const frameC = document.createElement("canvas"), frameX = frameC.getContext("2d");
 const rand = (a, b) => a + Math.random() * (b - a);
 const pick = arr => arr[Math.random() * arr.length | 0];
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -115,7 +117,7 @@ let W = 0, H = 0, S = 1;
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
   W = innerWidth; H = innerHeight; S = clamp(Math.min(W, H) / 800, .55, 1.4);
-  for (const [c, k] of [[fxC, dpr], [skyC, 1], [lightC, 1], [personC, dpr], [frontC, 1]]) {
+  for (const [c, k] of [[fxC, dpr], [skyC, 1], [lightC, 1], [personC, dpr], [bgC, dpr]]) {
     c.width = W * k; c.height = H * k;
     c.getContext("2d").setTransform(k, 0, 0, k, 0, 0);
   }
@@ -280,11 +282,11 @@ function segment(c, x0, y0, x1, y1, hue, light, width, alpha) {
   c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.stroke();
 }
 function updateFireworks(dt, now) {
-  if (now < until.firework) {
+  if (now < until.firework - 1800) {
     if (now > nextVolley) {                       // rentetan di seluruh lebar layar
-      const n = fireSources > 1 ? 4 : 2, off = Math.random();
+      const n = fireSources > 1 ? 3 : 2, off = Math.random();
       for (let i = 0; i < n; i++) setTimeout(() => launch(W * ((i + off) / n * .9 + .05)), i * rand(70, 150));
-      nextVolley = now + (fireSources > 1 ? rand(520, 800) : rand(650, 950));
+      nextVolley = now + (fireSources > 1 ? rand(800, 1050) : rand(950, 1250));
     }
     // air mancur api di sudut bawah
     for (const [bx, dir] of [[W * .06, 1], [W * .94, -1]])
@@ -638,37 +640,47 @@ function updateRain(dt, now) {
 
 /* ================= TRIGGER ================= */
 const NAMES = { firework: "🎆 Kembang api!", love: "💕 Penuh cinta", dj: "🌈 DJ time!", rain: "⛈️ Hujan badai" };
-let toastTimer, shownName = "";
-function showUI(type, label = NAMES[type]) {
-  document.querySelectorAll(".row").forEach(r => r.classList.toggle("active", r.dataset.g === type));
-  const t = $("toast");
-  if (shownName !== label) { t.textContent = label; shownName = label; }
-  t.classList.add("show");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    t.classList.remove("show"); shownName = "";
-    document.querySelectorAll(".row").forEach(r => r.classList.remove("active"));
-  }, 1000);
-}
-function trigger(type, points, now, hold = 2200) {
-  if (type === "firework") {
-    fireSources = points.length;
-    if (now > until.firework) { points.forEach(pt => launch(pt.x)); nextVolley = now + 250; }
-  }
-  if (type === "love") {
-    if (now > until.love) for (let i = 0; i < 45; i++) addHeart(points[0].x, points[0].y);
-    anchors.love = points[0];
-  }
+const DURATION = { firework: 6000, love: 6000, dj: 8000, rain: 7000 };
+const REST = 3000;                       // jeda setelah efek selesai
+const armed = { firework: true, love: true, dj: true, rain: true };
+let current = null, endsAt = 0, readyAt = 0;
+
+function start(type, points, now) {
+  current = type; endsAt = now + DURATION[type]; readyAt = endsAt + REST;
+  armed[type] = false;                   // gesture harus dilepas dulu sebelum bisa diulang
+  for (const k in until) until[k] = 0;
+  until[type] = endsAt;
+  if (type === "firework") { fireSources = points.length; points.forEach(pt => launch(pt.x)); nextVolley = now + 500; }
+  if (type === "love") { anchors.love = points[0]; for (let i = 0; i < 30; i++) addHeart(points[0].x, points[0].y); }
   if (type === "dj") anchors.dj = points;
-  if (type === "rain" && now > until.rain) nextBolt = now + 700;
-  // satu suasana dalam satu waktu
-  for (const k in until) if (k !== type) until[k] = Math.min(until[k], now);
-  until[type] = Math.max(until[type], now + hold);
-  showUI(type, type === "firework" && points.length > 1 ? "🎇 Pesta petasan!" : NAMES[type]);
+  if (type === "rain") nextBolt = now + 700;
+}
+function trigger(type, points, now) {
+  if (current === type && now < endsAt) {          // efek mengikuti tangan, durasi tidak bertambah
+    if (type === "love") anchors.love = points[0];
+    if (type === "dj") anchors.dj = points;
+    return;
+  }
+  if (now >= readyAt && armed[type]) start(type, points, now);
+}
+function updateTimer(now) {
+  let text = "";
+  if (current && now < endsAt) text = `${NAMES[current]} · ${Math.ceil((endsAt - now) / 1000)} dtk`;
+  else if (now < readyAt) text = `⏳ Jeda ${Math.ceil((readyAt - now) / 1000)} dtk`;
+  else current = null;
+  const t = $("toast");
+  if (t.textContent !== text && text) t.textContent = text;
+  t.classList.toggle("show", !!text);
+  document.querySelectorAll(".row").forEach(r => {
+    const on = r.dataset.g === current && now < endsAt;
+    r.classList.toggle("active", on);
+    if (on) r.querySelector("i").style.width = (endsAt - now) / DURATION[current] * 100 + "%";
+    else if (current) r.querySelector("i").style.width = "0";
+  });
 }
 function demo(type) {
   const c = { x: W / 2, y: H * .62 };
-  trigger(type, type === "firework" ? [{ x: W * .3 }, { x: W * .7 }] : [c], performance.now(), 7000);
+  start(type, type === "firework" ? [{ x: W * .3 }, { x: W * .7 }] : [c], performance.now());
 }
 document.querySelectorAll(".row").forEach(r => r.onclick = () => demo(r.dataset.g));
 addEventListener("keydown", e => { const g = ["firework", "love", "dj", "rain"][e.key - 1]; if (g) demo(g); });
@@ -726,13 +738,14 @@ function analyze(hands, now) {
     // gesture harus stabil beberapa frame, jadi tidak gampang salah baca
     streakCount[type] = found[type].length ? Math.min(6, streakCount[type] + 1) : Math.max(0, streakCount[type] - 2);
     progress[type] = streakCount[type] / 6;
+    if (streakCount[type] === 0) armed[type] = true;
     if (streakCount[type] >= 5 && found[type].length) trigger(type, found[type], now);
   }
-  document.querySelectorAll(".row").forEach(r => r.querySelector("i").style.width = progress[r.dataset.g] * 100 + "%");
+  if (!current) document.querySelectorAll(".row").forEach(r => r.querySelector("i").style.width = progress[r.dataset.g] * 100 + "%");
 }
 
 /* ================= PEMISAHAN ORANG ================= */
-let segmenter, layerOn = true, maskData = null, MW = 0, MH = 0, lastSeg = 0;
+let segmenter, layerOn = true, maskData = null, MW = 0, MH = 0;
 const small = document.createElement("canvas"), smallX = small.getContext("2d");
 const maskC = document.createElement("canvas"), maskX = maskC.getContext("2d");
 const tintC = document.createElement("canvas"), tintX = tintC.getContext("2d");
@@ -751,19 +764,18 @@ function updateMask(mask, w, h) {
     maskImg = maskX.createImageData(w, h); maskData = new Float32Array(w * h);
   }
   for (let i = 0; i < mask.length; i++) {
-    maskData[i] += (mask[i] - maskData[i]) * .7;         // haluskan antar frame
+    maskData[i] += (mask[i] - maskData[i]) * .92;        // nyaris tanpa jeda, agar tak berbayang
     const v = clamp((maskData[i] - .25) / .5, 0, 1);       // tepi lembut
     maskImg.data[i * 4 + 3] = v * v * (3 - 2 * v) * 255;
   }
   maskX.putImageData(maskImg, 0, 0);
 }
 function segmentPerson(now) {
-  if (!segmenter || !layerOn || now - lastSeg < 30) return;
-  lastSeg = now;
+  if (!segmenter || !layerOn) return;
   const k = 384 / video.videoWidth;
   const w = 384, h = Math.round(video.videoHeight * k);
   if (small.width !== w || small.height !== h) { small.width = w; small.height = h; }
-  smallX.drawImage(video, 0, 0, w, h);
+  smallX.drawImage(frameC, 0, 0, w, h);
   segmenter.segmentForVideo(small, now, res => {
     const m = res.confidenceMasks[res.confidenceMasks.length - 1];
     updateMask(m.getAsFloat32Array(), m.width, m.height);
@@ -780,6 +792,8 @@ function drawMirrored(c, img) {
   c.save(); c.translate(W, 0); c.scale(-1, 1); c.drawImage(img, ox, oy, w, h); c.restore();
 }
 function compose(now) {
+  bx2.clearRect(0, 0, W, H);
+  if (frameC.width && video.videoWidth) drawMirrored(bx2, frameC);
   px2.clearRect(0, 0, W, H);
   const active = Math.max(...Object.values(power));
   if (layerOn && maskData) {
@@ -790,16 +804,12 @@ function compose(now) {
       tintX.clearRect(0, 0, MW, MH); tintX.drawImage(maskC, 0, 0);
       tintX.globalCompositeOperation = "source-in";
       tintX.fillStyle = `hsl(${hue},100%,65%)`; tintX.fillRect(0, 0, MW, MH);
-      lx.save(); lx.filter = "blur(18px)"; lx.globalAlpha = active * .8; drawMirrored(lx, tintC); lx.restore();
+      lx.save(); lx.filter = "blur(18px)"; lx.globalAlpha = active * .45; drawMirrored(lx, tintC); lx.restore();
     }
-    drawMirrored(px2, video);
+    drawMirrored(px2, frameC);
     px2.globalCompositeOperation = "destination-in";
     px2.filter = "blur(2px)"; drawMirrored(px2, maskC); px2.filter = "none";
     px2.globalCompositeOperation = "source-over";
-    // sedikit cahaya efek menimpa badan
-    fr.globalCompositeOperation = "lighter";
-    fr.globalAlpha = .2; fr.drawImage(lightC, 0, 0, W, H); fr.drawImage(skyC, 0, 0, W, H);
-    fr.globalAlpha = 1; fr.globalCompositeOperation = "source-over";
   }
 }
 
@@ -811,6 +821,10 @@ function loop() {
 
   if (video.readyState >= 2 && video.videoWidth && video.currentTime !== lastVideoTime) {
     lastVideoTime = video.currentTime;
+    if (frameC.width !== video.videoWidth || frameC.height !== video.videoHeight) {
+      frameC.width = video.videoWidth; frameC.height = video.videoHeight;
+    }
+    frameX.drawImage(video, 0, 0);
     try {
       if (handLandmarker) analyze(handLandmarker.detectForVideo(video, now).landmarks || [], now);
       segmentPerson(now);
@@ -837,10 +851,10 @@ function loop() {
   updateLove(dt, now);
   updateFireworks(dt, now);
   compose(now);
+  updateTimer(now);
 
   if (flash.a > .005) {                           // cahaya ledakan menerangi ruangan
     lx.fillStyle = `hsla(${flash.hue},90%,70%,${flash.a})`; lx.fillRect(0, 0, W, H);
-    fr.fillStyle = `hsla(${flash.hue},90%,70%,${flash.a * .3})`; fr.fillRect(0, 0, W, H);
     flash.a *= Math.exp(-7 * dt);
   }
   shake *= Math.exp(-8 * dt);
